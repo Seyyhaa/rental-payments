@@ -21,10 +21,15 @@ def run_once():
         attempt = one(
             db,
             """
-            UPDATE payment_attempts SET next_check_at=now()+interval '60 seconds' WHERE reference=(
+            UPDATE payment_attempts SET next_check_at=now() +
+                CASE WHEN gateway='khqrpay' AND coalesce(provider_expires_at, expires_at)>now()
+                THEN interval '12 seconds' ELSE interval '60 seconds' END WHERE reference=(
                 SELECT reference FROM payment_attempts
                 WHERE (state='verified' OR (state IN ('pending','creation_unknown') AND method='khqr'))
-                AND (state='verified' OR created_at>now()-interval '7 days')
+                AND (state='verified' OR (gateway='payway' AND created_at>now()-interval '7 days')
+                    OR (gateway='khqrpay' AND ((state='creation_unknown' AND expires_at>now())
+                        OR (provider_link_id IS NOT NULL
+                            AND coalesce(provider_expires_at,expires_at)>now()-interval '65 minutes'))))
                 AND next_check_at<=now() ORDER BY next_check_at LIMIT 1 FOR UPDATE SKIP LOCKED
             ) RETURNING reference,booking_id,state
         """,

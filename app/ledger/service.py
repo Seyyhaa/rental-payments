@@ -1,8 +1,9 @@
 from fastapi import HTTPException
 from sqlalchemy.exc import IntegrityError
 
-from app.core import call, execute, many, one, staff, uid
-from app.ledger import provider
+from app.core import call, execute, many, now, one, staff, uid
+from app.ledger import khqrpay, provider
+from app.ledger.exchange import to_riel, usd_to_khr_rate
 
 
 def booking(identifier, request):
@@ -36,15 +37,16 @@ def status(db, item):
         "SELECT * FROM ledger WHERE booking_id=:id ORDER BY recorded_at,id",
         id=item["id"],
     )
-    attempt = one(
+    saved_attempt = one(
         db,
-        """
-        SELECT reference,state,checkout_url,method FROM payment_attempts WHERE booking_id=:id
-    """,
+        "SELECT * FROM payment_attempts WHERE booking_id=:id",
         id=item["id"],
     )
-    if attempt and item["status"] != "pending":
-        attempt["checkout_url"] = None
+    attempt = (
+        attempt_view(saved_attempt, item["status"] == "pending")
+        if saved_attempt
+        else None
+    )
     damage = many(
         db,
         """
@@ -245,8 +247,49 @@ def cash(db, item, user, body, request, adjustment=False):
     return result
 
 
-def attempt_view(attempt):
-    return {k: attempt[k] for k in ("reference", "state", "checkout_url", "method")}
+def checkout_config(tenant):
+    if khqrpay.enabled_for(tenant):
+        _, merchant, _ = khqrpay.credentials(tenant)
+        return "khqrpay", merchant
+    return "payway", provider.merchant()
+
+
+def attempt_view(attempt, booking_pending=True):
+    view = {
+        k: attempt[k]
+        for k in (
+            "reference",
+            "state",
+            "checkout_url",
+            "method",
+            "settlement_minor",
+            "settlement_currency",
+            "exchange_rate",
+            "exchange_rate_date",
+            "gateway",
+            "qr_string",
+            "provider_expires_at",
+        )
+    }
+    expires = view["provider_expires_at"]
+    view["qr_expired"] = bool(expires and expires <= now())
+    view["test_payment"] = view["gateway"] == "khqrpay" and attempt[
+        "merchant"
+    ].endswith(":test")
+    if (
+        not booking_pending
+        or attempt["expires_at"] <= now()
+        or view["qr_expired"]
+        or attempt["state"] not in {"pending", "manual"}
+    ):
+        view.update(checkout_url=None, qr_string=None)
+    if (
+        view["method"] == "merchant_link"
+        and view["checkout_url"]
+        and not provider.allowed_manual_url(view["checkout_url"])
+    ):
+        view["checkout_url"] = None
+    return view
 
 
 def create_attempt(db, item, user, request):
@@ -254,12 +297,21 @@ def create_attempt(db, item, user, request):
         raise HTTPException(403, "Only the renter can start checkout")
     if item["status"] != "pending" or item["payment_method"] == "cash":
         raise HTTPException(409, "Online checkout is unavailable")
+    prior = one(
+        db, "SELECT * FROM payment_attempts WHERE booking_id=:id", id=item["id"]
+    )
+    if prior:
+        return attempt_view(prior)
     method = item["payment_method"]
-    merchant_id = provider.merchant() if method == "khqr" else item["tenant_id"]
+    gateway, merchant_id = (
+        checkout_config(item["tenant_id"])
+        if method == "khqr"
+        else ("payway", item["tenant_id"])
+    )
     link = (
         one(
             db,
-            "SELECT url FROM merchant_links WHERE tenant_id=:tenant",
+            "SELECT url,settlement_currency FROM merchant_links WHERE tenant_id=:tenant",
             tenant=item["tenant_id"],
         )
         if method == "merchant_link"
@@ -269,12 +321,21 @@ def create_attempt(db, item, user, request):
         not link or not provider.allowed_manual_url(link["url"])
     ):
         raise HTTPException(409, "Shop has no enabled manual merchant link")
+    db.rollback()
+    rate, rate_date, settlement = None, None, None
+    if item["currency"] == "USD" and (
+        gateway == "khqrpay" or (link and link["settlement_currency"] == "KHR")
+    ):
+        rate, rate_date = usd_to_khr_rate()
+        settlement = to_riel(item["rental_minor"], rate)
     attempt = one(
         db,
         """
         INSERT INTO payment_attempts(reference,booking_id,tenant_id,merchant,amount_minor,currency,expires_at,
-                                     state,checkout_url,method)
-        VALUES (:ref,:booking,:tenant,:merchant,:amount,:currency,:expiry,:state,:url,:method)
+                                     state,checkout_url,method,settlement_minor,settlement_currency,
+                                     exchange_rate,exchange_rate_date,gateway)
+        VALUES (:ref,:booking,:tenant,:merchant,:amount,:currency,:expiry,:state,:url,:method,
+                :settlement,:settlement_currency,:rate,:rate_date,:gateway)
         ON CONFLICT (booking_id) DO NOTHING RETURNING *
     """,
         ref=uid(),
@@ -287,6 +348,11 @@ def create_attempt(db, item, user, request):
         state="manual" if link else "creating",
         url=link["url"] if link else None,
         method=method,
+        settlement=settlement,
+        settlement_currency="KHR" if settlement is not None else None,
+        rate=rate,
+        rate_date=rate_date,
+        gateway=gateway,
     )
     if not attempt:
         prior = one(
@@ -297,30 +363,47 @@ def create_attempt(db, item, user, request):
     db.commit()
     if link:
         return attempt_view(attempt)
+    return attempt_view(create_gateway_checkout(db, attempt, request, user["id"]))
+
+
+def create_gateway_checkout(db, attempt, request, actor_id):
     try:
-        link_id, url = provider.create_link(attempt)
-    except HTTPException:
+        if attempt["gateway"] == "khqrpay":
+            link_id, url, qr, expires = khqrpay.create(attempt)
+        else:
+            link_id, url = provider.create_link(attempt)
+            qr, expires = None, None
+    except HTTPException as error:
         # PayWay permits duplicate merchant references. A timed-out create requires review.
+        state = (
+            "failed"
+            if attempt["gateway"] == "khqrpay" and error.status_code == 409
+            else "creation_unknown"
+        )
         execute(
             db,
-            "UPDATE payment_attempts SET state='creation_unknown' WHERE reference=:ref",
+            "UPDATE payment_attempts SET state=:state WHERE reference=:ref AND state IN ('creating','creation_unknown')",
             ref=attempt["reference"],
+            state=state,
         )
-        audit(db, attempt, "checkout.creation_unknown", request, user["id"])
+        audit(db, attempt, f"checkout.{state}", request, actor_id)
         db.commit()
         raise
     result = one(
         db,
         """
-        UPDATE payment_attempts SET checkout_url=:url,provider_link_id=:link,state='pending'
-        WHERE reference=:ref RETURNING *
+        UPDATE payment_attempts SET checkout_url=:url,provider_link_id=:link,state='pending',
+        qr_string=:qr,provider_expires_at=:expiry
+        WHERE reference=:ref AND state IN ('creating','creation_unknown') RETURNING *
     """,
         url=url,
         link=link_id,
+        qr=qr,
+        expiry=expires,
         ref=attempt["reference"],
     )
     db.commit()
-    return attempt_view(result)
+    return result or candidate(db, attempt["reference"])
 
 
 def candidate(db, reference):
@@ -333,6 +416,10 @@ def candidate(db, reference):
     return attempt
 
 
+def manual_receipt_reference(receipt):
+    return f"aba-manual-v2:{receipt.strip().upper()}"
+
+
 def record_verified(db, attempt, verified, request):
     if (
         not verified
@@ -343,14 +430,32 @@ def record_verified(db, attempt, verified, request):
         )
     ):
         return {"state": "pending_verification"}
+    if attempt["method"] == "merchant_link":
+        receipt_reference = verified["provider_ref"].removeprefix("aba-manual-v2:")
+        legacy_match = one(
+            db,
+            """
+            SELECT reference FROM payment_attempts
+            WHERE method='merchant_link' AND reference<>:reference
+              AND provider_ref LIKE 'manual:%'
+              AND upper(btrim(substring(provider_ref from '^manual:[^:]+:(.*)$'))) = :receipt
+            LIMIT 1
+            """,
+            reference=attempt["reference"],
+            receipt=receipt_reference,
+        )
+        if legacy_match:
+            raise HTTPException(409, "Transaction already reconciled")
     try:
         updated = one(
             db,
             """
-            UPDATE payment_attempts SET provider_ref=:transaction,state='verified'
+            UPDATE payment_attempts SET provider_ref=:transaction,state='verified',
+            provider_approved_at=:approved_at
             WHERE reference=:ref AND state IN ('pending','creation_unknown','manual') RETURNING *
         """,
             transaction=verified["provider_ref"],
+            approved_at=verified.get("provider_approved_at"),
             ref=attempt["reference"],
         )
         if updated:
@@ -375,17 +480,27 @@ def finish(db, reference, request):
     request.state.booking_id = attempt["booking_id"]
     if attempt["state"] != "verified":
         return {"state": attempt["state"]}
-    outcome = call(
-        "booking",
-        "PUT",
-        f"/internal/bookings/{attempt['booking_id']}/confirm-payment",
-        request,
-        json={
-            "reference": reference,
-            "amount_minor": attempt["amount_minor"],
-            "currency": attempt["currency"],
-        },
-    )["outcome"]
+    late_khqr = (
+        attempt["gateway"] == "khqrpay"
+        and attempt["provider_approved_at"]
+        and attempt["provider_expires_at"]
+        and attempt["provider_approved_at"] > attempt["provider_expires_at"]
+    )
+    outcome = (
+        "reconciliation"
+        if late_khqr
+        else call(
+            "booking",
+            "PUT",
+            f"/internal/bookings/{attempt['booking_id']}/confirm-payment",
+            request,
+            json={
+                "reference": reference,
+                "amount_minor": attempt["amount_minor"],
+                "currency": attempt["currency"],
+            },
+        )["outcome"]
+    )
     result = one(
         db,
         """
@@ -414,7 +529,8 @@ def finish(db, reference, request):
         ledger_entry(
             db, item, "payments", entry, request, attempt["method"], entry.amount_minor
         )
-        audit(db, attempt, f"payment.{outcome}", request)
+        note = "KHQRPay approved after the checkout deadline" if late_khqr else ""
+        audit(db, attempt, f"payment.{outcome}", request, note=note)
     db.commit()
     return {"state": outcome}
 
@@ -423,6 +539,8 @@ def reconcile(db, reference, transaction, request):
     attempt = candidate(db, reference)
     request.state.booking_id = attempt["booking_id"]
     if attempt["method"] != "khqr":
+        raise HTTPException(404, "Payment attempt unavailable")
+    if attempt["gateway"] == "khqrpay" and transaction is not None:
         raise HTTPException(404, "Payment attempt unavailable")
     if attempt["state"] in (
         "confirmed",
@@ -433,4 +551,22 @@ def reconcile(db, reference, transaction, request):
         return finish(db, reference, request)
     if attempt["state"] == "creating":
         return {"state": "pending_verification"}
+    if attempt["gateway"] == "khqrpay":
+        if attempt["state"] == "creation_unknown" and attempt["expires_at"] > now():
+            attempt = create_gateway_checkout(db, attempt, request, "khqrpay")
+        expires, verified = khqrpay.verify(attempt)
+        if expires and (
+            not attempt["provider_expires_at"] or expires > attempt["provider_expires_at"]
+        ):
+            execute(
+                db,
+                """
+                UPDATE payment_attempts SET provider_expires_at=greatest(provider_expires_at,:expiry)
+                WHERE reference=:ref AND state='pending'
+                """,
+                expiry=expires,
+                ref=reference,
+            )
+            db.commit()
+        return record_verified(db, attempt, verified, request)
     return record_verified(db, attempt, provider.verify(attempt, transaction), request)

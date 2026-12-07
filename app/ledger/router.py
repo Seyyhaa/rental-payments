@@ -19,7 +19,9 @@ from app.ledger.service import (
     booking,
     candidate,
     cash,
+    checkout_config,
     create_attempt,
+    manual_receipt_reference,
     reconcile,
     record_verified,
     status,
@@ -34,12 +36,12 @@ def options(tenant: str, db=Depends(database)):
         db, "SELECT url FROM merchant_links WHERE tenant_id=:tenant", tenant=tenant
     )
     try:
-        provider.merchant()
-        khqr = True
+        gateway, _ = checkout_config(tenant)
     except HTTPException:
-        khqr = False
+        gateway = None
     return {
-        "khqr": khqr,
+        "khqr": bool(gateway),
+        "khqr_gateway": gateway,
         "merchant_link": bool(link and provider.allowed_manual_url(link["url"])),
     }
 
@@ -80,6 +82,16 @@ def checkout(identifier: str, request: Request, db=Depends(database)):
     return create_attempt(db, booking(identifier, request), actor(request), request)
 
 
+@router.get("/shops/{tenant}/merchant-link")
+def merchant_link_settings(tenant: str, request: Request, db=Depends(database)):
+    staff(actor(request), tenant, ("owner",))
+    return one(
+        db,
+        "SELECT url,settlement_currency FROM merchant_links WHERE tenant_id=:tenant",
+        tenant=tenant,
+    ) or {"url": "", "settlement_currency": "booking"}
+
+
 @router.put("/shops/{tenant}/merchant-link")
 def save_link(tenant: str, body: MerchantLink, request: Request, db=Depends(database)):
     user = actor(request)
@@ -89,10 +101,13 @@ def save_link(tenant: str, body: MerchantLink, request: Request, db=Depends(data
     execute(
         db,
         """
-        INSERT INTO merchant_links VALUES (:tenant,:url) ON CONFLICT (tenant_id) DO UPDATE SET url=excluded.url
+        INSERT INTO merchant_links (tenant_id,url,settlement_currency) VALUES (:tenant,:url,coalesce(:currency,'booking'))
+        ON CONFLICT (tenant_id) DO UPDATE SET url=excluded.url,
+        settlement_currency=coalesce(:currency,merchant_links.settlement_currency)
     """,
         tenant=tenant,
         url=body.url,
+        currency=body.settlement_currency,
     )
     audit(db, {"reference": tenant}, "merchant_link.changed", request, user["id"])
     db.commit()
@@ -113,10 +128,9 @@ def manual(identifier: str, body: Cash, request: Request, db=Depends(database)):
         raise HTTPException(
             422, "Manual reconciliation requires a bank receipt reference and notes"
         )
-    if (
-        body.currency != attempt["currency"]
-        or body.amount_minor != attempt["amount_minor"]
-    ):
+    settlement_currency = attempt["settlement_currency"] or attempt["currency"]
+    settlement_minor = attempt["settlement_minor"] or attempt["amount_minor"]
+    if body.currency != settlement_currency or body.amount_minor != settlement_minor:
         raise HTTPException(409, "Receipt amount or currency does not match")
     return record_verified(
         db,
@@ -124,10 +138,10 @@ def manual(identifier: str, body: Cash, request: Request, db=Depends(database)):
         {
             "reference": attempt["reference"],
             "merchant": attempt["merchant"],
-            "amount_minor": body.amount_minor,
-            "currency": body.currency,
+            "amount_minor": attempt["amount_minor"],
+            "currency": attempt["currency"],
             "approved": True,
-            "provider_ref": f"manual:{attempt['merchant']}:{body.receipt}",
+            "provider_ref": manual_receipt_reference(body.receipt),
             "actor_id": user["id"],
             "note": body.note,
         },

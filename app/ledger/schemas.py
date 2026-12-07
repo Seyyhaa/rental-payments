@@ -21,6 +21,7 @@ class Adjustment(Cash):
 
 class MerchantLink(BaseModel):
     url: str = Field(max_length=400)
+    settlement_currency: Literal["booking", "KHR"] | None = None
 
 
 class Resolution(BaseModel):
