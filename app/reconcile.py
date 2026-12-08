@@ -23,7 +23,7 @@ def run_once():
             """
             UPDATE payment_attempts SET next_check_at=now() +
                 CASE WHEN gateway='khqrpay' AND coalesce(provider_expires_at, expires_at)>now()
-                THEN interval '12 seconds' ELSE interval '60 seconds' END WHERE reference=(
+                THEN interval '5 seconds' ELSE interval '60 seconds' END WHERE reference=(
                 SELECT reference FROM payment_attempts
                 WHERE (state='verified' OR (state IN ('pending','creation_unknown') AND method='khqr'))
                 AND (state='verified' OR (gateway='payway' AND created_at>now()-interval '7 days')
@@ -66,4 +66,4 @@ def run_once():
 if __name__ == "__main__":
     while True:
         run_once()
-        time.sleep(7)
+        time.sleep(3)
